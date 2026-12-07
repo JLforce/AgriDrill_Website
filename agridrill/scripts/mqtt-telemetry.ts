@@ -209,12 +209,71 @@ const mqttClient = mqtt.connect(
 );
 
 // ============================================================
-// MQTT TOPIC
+// MQTT TOPICS
 // ============================================================
 
 const TELEMETRY_TOPIC = "agridrill/status";
 
+// NEW: the ESP32 publishes structured alerts (such as
+// NO SEEDLINGS DETECTED) on this separate topic.
+const ALERTS_TOPIC = "agridrill/alerts";
+
+// The notification "type" saved for the NO SEEDLINGS popup.
+// This must match the type your dashboard modal looks for.
+// (It is the same type the old "Seedling Empty" message used.)
+const NO_SEEDLINGS_TYPE = "seedling_empty";
+const NO_SEEDLINGS_TEXT =
+  "No seedling detected on the conveyor. Please refill the seedling supply.";
+
 let obstacleActive = false;
+
+// NEW: prevents duplicate NO SEEDLINGS notifications, because the
+// ESP32 reports it on BOTH the alerts topic and the status topic.
+let noSeedlingsActive = false;
+
+// NEW: remembers the last alert timestamp that was processed.
+let lastAlertTs: number | null = null;
+
+// ============================================================
+// NO SEEDLINGS HANDLER (NEW)
+// Used by both the alerts topic and the old status text.
+// ============================================================
+
+async function handleNoSeedlings(source: string) {
+  if (noSeedlingsActive) {
+    console.log(
+      "No-seedlings alert already handled. Duplicate ignored."
+    );
+
+    return;
+  }
+
+  // Lock immediately so the second message (alerts + status)
+  // cannot create a duplicate notification.
+  noSeedlingsActive = true;
+
+  await updateMachineStatus(
+    "NO SEEDLINGS",
+    "DETECTED",
+    source
+  );
+
+  const result = await createNotification(
+    NO_SEEDLINGS_TYPE,
+    NO_SEEDLINGS_TEXT
+  );
+
+  if (result !== "saved") {
+    // Nothing was saved, so allow the next message to try again.
+    noSeedlingsActive = false;
+
+    return;
+  }
+
+  console.log(
+    "No-seedlings notification saved to Supabase."
+  );
+}
 
 // ============================================================
 // MQTT CONNECT
@@ -223,31 +282,95 @@ let obstacleActive = false;
 mqttClient.on("connect", () => {
   console.log("Connected to HiveMQ Cloud.");
 
-  mqttClient.subscribe(TELEMETRY_TOPIC, (error) => {
-    if (error) {
-      console.error(
-        "Failed to subscribe to telemetry topic:",
-        error
-      );
+  mqttClient.subscribe(
+    [TELEMETRY_TOPIC, ALERTS_TOPIC],
+    (error) => {
+      if (error) {
+        console.error(
+          "Failed to subscribe to topics:",
+          error
+        );
 
-      return;
+        return;
+      }
+
+      console.log(`Subscribed to ${TELEMETRY_TOPIC}`);
+      console.log(`Subscribed to ${ALERTS_TOPIC}`);
+      console.log("Waiting for AgriDrill telemetry...");
     }
-
-    console.log(`Subscribed to ${TELEMETRY_TOPIC}`);
-    console.log("Waiting for AgriDrill telemetry...");
-  });
+  );
 });
 
 // ============================================================
 // MQTT MESSAGE
 // ============================================================
 
-mqttClient.on("message", async (topic, message) => {
-  if (topic !== TELEMETRY_TOPIC) {
+mqttClient.on("message", async (topic, message, packet) => {
+  const payload = message.toString().trim();
+
+  // ==========================================================
+  // ALERTS TOPIC (NEW)
+  // ==========================================================
+
+  if (topic === ALERTS_TOPIC) {
+    // The ESP32 sends an empty message at the start of every run
+    // to clear the old alert. Use it to reset our duplicate lock.
+    if (payload === "") {
+      noSeedlingsActive = false;
+      console.log("Alert cleared. Ready for the next alert.");
+
+      return;
+    }
+
+    // The alert is a retained message, so the broker re-sends the
+    // last one every time this script starts. That is an OLD alert,
+    // so ignore it. Live alerts are not flagged as retained.
+    if (packet.retain) {
+      console.log(
+        "Retained (old) alert ignored:",
+        payload
+      );
+
+      return;
+    }
+
+    console.log("MQTT alert received:", payload);
+
+    let alert: { event?: string; message?: string; ts?: number };
+
+    try {
+      alert = JSON.parse(payload);
+    } catch {
+      console.error("Alert is not valid JSON. Ignoring.");
+
+      return;
+    }
+
+    // Skip an alert we already processed (same timestamp).
+    if (alert.ts !== undefined && alert.ts === lastAlertTs) {
+      console.log("Same alert timestamp. Duplicate ignored.");
+
+      return;
+    }
+
+    if (alert.ts !== undefined) {
+      lastAlertTs = alert.ts;
+    }
+
+    if (alert.event === "NO_SEEDLINGS") {
+      await handleNoSeedlings(payload);
+    }
+
     return;
   }
 
-  const payload = message.toString().trim();
+  // ==========================================================
+  // ANYTHING ELSE MUST BE THE STATUS TOPIC
+  // ==========================================================
+
+  if (topic !== TELEMETRY_TOPIC) {
+    return;
+  }
 
   console.log("MQTT message received:", payload);
 
@@ -266,6 +389,9 @@ mqttClient.on("message", async (topic, message) => {
   }
 
   if (payload === "AGRIDRILL START REQUEST RECEIVED") {
+    // A new run is starting, so allow a fresh NO SEEDLINGS alert.
+    noSeedlingsActive = false;
+
     await updateMachineStatus(
       "AGRI DRILL",
       "START",
@@ -432,7 +558,19 @@ mqttClient.on("message", async (topic, message) => {
   }
 
   // ==========================================================
-  // SEEDLING EMPTY
+  // NO SEEDLINGS DETECTED (NEW)
+  // The ESP32 also sends this plain text on the status topic.
+  // It shares a duplicate lock with the alerts topic above.
+  // ==========================================================
+
+  if (payload === "NO SEEDLINGS DETECTED") {
+    await handleNoSeedlings(payload);
+
+    return;
+  }
+
+  // ==========================================================
+  // SEEDLING EMPTY (older message, kept for compatibility)
   // ==========================================================
 
   if (payload === "Seedling Empty") {
@@ -446,8 +584,8 @@ mqttClient.on("message", async (topic, message) => {
     // Create the seedling-empty notification
     // for the operator.
     const result = await createNotification(
-      "seedling_empty",
-      "No seedling detected on the conveyor. Please refill the seedling supply."
+      NO_SEEDLINGS_TYPE,
+      NO_SEEDLINGS_TEXT
     );
 
     if (result === "saved") {
